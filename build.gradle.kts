@@ -1,10 +1,12 @@
-plugins { `java-library` }
+plugins {
+    `java-library`
+    `maven-publish`
+}
 
 group = "space.nows"
-version = providers.gradleProperty("nows_version").orElse("development").get()
 
-base {
-    archivesName.set("nows-remapper")
+repositories {
+    mavenCentral()
 }
 
 dependencies {
@@ -16,7 +18,6 @@ dependencies {
 }
 
 java {
-    toolchain.languageVersion.set(JavaLanguageVersion.of(25))
     withSourcesJar()
 }
 
@@ -37,5 +38,30 @@ tasks.withType<AbstractArchiveTask>().configureEach {
 tasks.jar {
     from("LICENSE") {
         into("META-INF")
+    }
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+            pom {
+                name.set("Nows Remapper")
+                description.set("Remaps a Minecraft JAR to official Mojang names.")
+                url.set("https://github.com/NowsMC/NowsRemapper")
+                licenses {
+                    license {
+                        name.set("Apache License, Version 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0")
+                    }
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = "PublishingMaven"
+            url = uri(layout.projectDirectory.dir(".publishing/maven"))
+        }
     }
 }
