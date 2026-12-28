@@ -1,6 +1,7 @@
 plugins {
     `java-library`
     `maven-publish`
+    signing
 }
 
 group = "space.nows"
@@ -33,6 +34,14 @@ tasks.test {
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+}
+
+// Signs only when a key is given, so local builds do not need GPG.
+if (hasProperty("signing.gnupg.keyName")) {
+    signing {
+        useGpgCmd()
+        sign(publishing.publications)
+    }
 }
 
 tasks.jar {
