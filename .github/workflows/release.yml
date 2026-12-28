@@ -78,13 +78,24 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           : "${GPG_PRIVATE_KEY:?Missing Actions secret GPG_PRIVATE_KEY}"
           : "${GPG_KEY_ID:?Missing Actions variable GPG_KEY_ID}"
           install -d -m 700 "${HOME}/.gnupg"
+          # Lets gpg take the passphrase from Gradle without a terminal
+          printf '%s\n' 'pinentry-mode loopback' > "${HOME}/.gnupg/gpg.conf"
+          printf '%s\n' 'allow-loopback-pinentry' > "${HOME}/.gnupg/gpg-agent.conf"
+          gpgconf --kill gpg-agent || true
           printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
           gpg --batch --list-secret-keys "${GPG_KEY_ID}" >/dev/null
+          # Test signing now, so a bad key or passphrase fails here with gpg's own message
+          if ! printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --no-tty --passphrase-fd 0 \
+              --local-user "${GPG_KEY_ID}" --armor --detach-sign --output - gradle.properties >/dev/null; then
+            echo "::error::GPG test signing failed. Check GPG_PASSPHRASE, GPG_KEY_ID and key expiry."
+            exit 1
+          fi
 
       - name: Install rclone
         shell: bash
