@@ -1,0 +1,144 @@
+name: Nows Remapper Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (must match gradle.properties)
+        required: true
+        default: "0.12.1"
+      dry_run:
+        description: Simulate B2 uploads without modifying the bucket
+        type: boolean
+        required: true
+        default: true
+
+concurrency:
+  group: nows-remapper-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish Nows Remapper
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      B2_BUCKET: nows-space-files
+      B2_MAVEN_PREFIX: maven
+      ARTIFACT_PATHS: space/nows/nows-remapper
+      RCLONE_CONFIG_B2_TYPE: b2
+      RCLONE_CONFIG_B2_ACCOUNT: ${{ secrets.B2_APPLICATION_KEY_ID }}
+      RCLONE_CONFIG_B2_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+      RCLONE_CONFIG_B2_HARD_DELETE: "false"
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Validate release version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          EXPECTED_VERSION="$(sed -n 's/^version=//p' gradle.properties | head -n 1)"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version: ${VERSION}" >&2
+            exit 1
+          fi
+          if [[ "${VERSION}" != "${EXPECTED_VERSION}" ]]; then
+            echo "Release version ${VERSION} does not match gradle.properties (${EXPECTED_VERSION})." >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Import Maven signing key
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          : "${GPG_PRIVATE_KEY:?Missing Actions secret GPG_PRIVATE_KEY}"
+          : "${GPG_KEY_ID:?Missing Actions variable GPG_KEY_ID}"
+          install -d -m 700 "${HOME}/.gnupg"
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          gpg --batch --list-secret-keys "${GPG_KEY_ID}" >/dev/null
+
+      - name: Install rclone
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Fetch published metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          for path in ${ARTIFACT_PATHS}; do
+            remote="b2:${B2_BUCKET}/${B2_MAVEN_PREFIX}/${path}"
+            # rclone exits with 3 when the directory does not exist yet
+            existing="$(rclone lsf "${remote}/${VERSION}" || [[ $? -eq 3 ]])"
+            if [[ -n "${existing}" ]]; then
+              echo "${path} ${VERSION} is already published. Bump the version instead." >&2
+              exit 1
+            fi
+            # Gradle merges into these files, so earlier versions stay listed
+            rclone copy "${remote}" ".publishing/maven/${path}" --include "/maven-metadata.xml" || [[ $? -eq 3 ]]
+          done
+
+      - name: Build and publish to a local signed Maven layout
+        shell: bash
+        env:
+          GPG_KEY_ID: ${{ vars.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          # -P, not ORG_GRADLE_PROJECT_*: gradlew runs under sh, which drops variable names with dots
+          ./gradlew --no-daemon --stacktrace build publishAllPublicationsToPublishingMavenRepository \
+            -Psigning.gnupg.executable=gpg \
+            -Psigning.gnupg.keyName="${GPG_KEY_ID}" \
+            -Psigning.gnupg.passphrase="${GPG_PASSPHRASE}"
+          VERSION="${{ steps.version.outputs.version }}"
+          for path in ${ARTIFACT_PATHS}; do
+            compgen -G ".publishing/maven/${path}/${VERSION}/*.pom.asc" >/dev/null
+          done
+
+      - name: Upload to Backblaze B2
+        shell: bash
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          DEST="b2:${B2_BUCKET}/${B2_MAVEN_PREFIX}"
+          RCLONE_FLAGS=(--checksum --transfers 8 --checkers 16 --stats 30s)
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            RCLONE_FLAGS+=(--dry-run --verbose)
+            echo "B2 DRY RUN: no objects will be uploaded or overwritten."
+          fi
+          # Artifacts first, so metadata never points at files that are not there yet
+          rclone copy .publishing/maven "${DEST}" --exclude "maven-metadata.xml*" "${RCLONE_FLAGS[@]}"
+          rclone copy .publishing/maven "${DEST}" --include "maven-metadata.xml*" "${RCLONE_FLAGS[@]}"
