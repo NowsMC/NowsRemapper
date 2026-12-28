@@ -36,7 +36,6 @@ tasks.withType<AbstractArchiveTask>().configureEach {
     isReproducibleFileOrder = true
 }
 
-// Signs only when a key is given, so local builds do not need GPG.
 if (hasProperty("signing.gnupg.keyName")) {
     signing {
         useGpgCmd()
